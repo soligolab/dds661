@@ -474,6 +474,33 @@ def _poll_once(client: mqtt.Client, cfg: Dict[str, Any]) -> None:
             if delay_between_devices_s > 0:
                 time.sleep(delay_between_devices_s)
 
+def _bus_key(cfg: Dict[str, Any], dev: Dict[str, Any]) -> str:
+    """Identita' fisica del bus: due device con la stessa chiave non si leggono in parallelo."""
+    try:
+        tc = resolve_transport(cfg, dev)
+    except Exception:
+        return "non-risolto"  # l'errore lo registra _poll_once, device per device
+    if tc.protocol == "rtu":
+        return f"serial:{tc.port}"
+    return f"tcp:{tc.host}:{tc.tcp_port}"
+
+def _split_by_bus(cfg: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """Una config per bus, con i soli device di quel bus, nell'ordine del file."""
+    groups: Dict[str, list] = {}
+    for d in cfg.get("devices") or []:
+        groups.setdefault(_bus_key(cfg, d), []).append(d)
+    return {k: {**cfg, "devices": devs} for k, devs in groups.items()}
+
+def _poll_loop(client: mqtt.Client, cfg: Dict[str, Any], period_s: float) -> None:
+    while not _stop_evt.is_set():
+        start = time.monotonic()
+        try:
+            _poll_once(client, cfg)
+        except Exception:
+            # Un'eccezione qui spegnerebbe in silenzio un solo bus, col servizio 'active'.
+            log.exception("Polling cycle failed")
+        _stop_evt.wait(max(0.0, period_s - (time.monotonic() - start)))
+
 def run_poll(cfg: Dict[str, Any], oneshot: bool = False) -> None:
     _validate_devices(cfg)
     client = _mqtt_client(cfg)
@@ -496,13 +523,21 @@ def run_poll(cfg: Dict[str, Any], oneshot: bool = False) -> None:
     except Exception:
         pass
 
-    log.info("Starting polling loop; period_s=%.3f", period_s)
+    # Un thread per bus: i contatori sulla seriale (circa 5 s l'uno) non devono rallentare
+    # ingressi e temperature, che stanno dietro il DR302.
+    buses = _split_by_bus(cfg)
+    if not buses:
+        log.warning("No devices configured; nothing to poll.")
+    log.info("Starting polling loop; period_s=%.3f buses=%s", period_s,
+             {k: len(c["devices"]) for k, c in buses.items()})
+    threads = [threading.Thread(target=_poll_loop, args=(client, c, period_s), name=f"bus-{k}")
+               for k, c in buses.items()]
+    for t in threads:
+        t.start()
     while not _stop_evt.is_set():
-        start = time.time()
-        _poll_once(client, cfg)
-        elapsed = time.time() - start
-        delay = max(0.0, period_s - elapsed)
-        _stop_evt.wait(delay)
+        _stop_evt.wait(1.0)
+    for t in threads:
+        t.join()
 
     client.loop_stop()
     client.disconnect()

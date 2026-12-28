@@ -85,5 +85,48 @@ all_null = bool(keys) and all(k in nan_payload and nan_payload[k] is None for k 
 print(f"  publish emesso={bool(published)} tutte null={all_null}")
 if not published or not all_null: fails.append("gestione device assente")
 
+print("\n7) un thread per bus: un bus lento non rallenta l'altro")
+import threading, time
+mix = {**CFG, "devices": [
+    {"id": 10, "type": "dds661", "name": "A"},
+    {"id": 10, "type": "ds18b20", "name": "B", "link": "dr302"},
+    {"id": 11, "type": "dds661", "name": "C"},
+    {"id": 5, "type": "mcm260", "name": "D", "link": "dr302"}]}
+buses = polling._split_by_bus(mix)
+split = [[d["name"] for d in c["devices"]] for c in buses.values()]
+print(f"  gruppi: {split}")
+if split != [["A", "C"], ["B", "D"]]: fails.append("raggruppamento per bus")
+
+counts, overlap, busy = {}, [], {}
+lock = threading.Lock()
+def _fake_poll(client, cfg):
+    k = cfg["devices"][0]["name"]
+    with lock:
+        if busy.get(k): overlap.append(k)
+        busy[k] = True
+        counts[k] = counts.get(k, 0) + 1
+        first = counts[k] == 1
+    time.sleep(1.0 if k == "A" else 0.01)
+    with lock: busy[k] = False
+    if k == "B" and first: raise RuntimeError("errore di prova: il bus deve continuare")
+
+class FakeClient(FakeMqtt):
+    def loop_stop(self): pass
+    def disconnect(self): pass
+
+saved = {n: getattr(polling, n) for n in ("_poll_once", "_mqtt_client", "_mqtt_connect", "_ha_publish_discovery")}
+polling._poll_once = _fake_poll
+polling._mqtt_client = lambda cfg: FakeClient()
+polling._mqtt_connect = polling._ha_publish_discovery = lambda *a: None
+threading.Timer(2.5, polling._stop_evt.set).start()
+t0 = time.monotonic()
+polling.run_poll({**mix, "polling": {**CFG["polling"], "period_s": 0.1}})
+took = time.monotonic() - t0
+for n, f in saved.items(): setattr(polling, n, f)
+polling._stop_evt.clear()
+print(f"  cicli in 2,5 s: {counts}, sovrapposizioni={overlap}, arresto dopo {took:.1f} s")
+if counts.get("A", 0) > 3 or counts.get("B", 0) < 10 or overlap or took > 5:
+    fails.append("polling parallelo per bus")
+
 print("\nRISULTATO:", "tutti i controlli superati" if not fails else f"FALLITI: {fails}")
 sys.exit(1 if fails else 0)
